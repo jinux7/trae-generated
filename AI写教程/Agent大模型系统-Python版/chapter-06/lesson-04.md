@@ -1,0 +1,307 @@
+# 6.4 Agent 长期记忆：Store、用户画像与跨会话保存
+> 第 6 章 · Agent Memory、会话恢复与 Agentic RAG
+
+上一节收尾的时候我留了句话：换个 `thread_id`，教练立马不认识你了。
+
+咱们现在就把它跑一遍，证明这不是吓唬你：
+
+```python
+# 在 lesson02 的基础上，换一个新 thread
+chat(agent, "s_demo_001", "我叫小林，目标岗位是后端开发。")   # 旧会话里说过
+print(chat(agent, "s_demo_002", "我叫什么？目标岗位是什么？"))
+```
+
+结果会答「抱歉，我还不知道你的名字和岗位」。
+
+原因很简单：**checkpointer 管的是「这一条 thread 的对话状态」，它的隔离粒度是 thread，不是用户。** 面试教练的真实使用场景是：用户今天练一场，明天练一场，后天复盘一场——每一场都应该是独立的 thread（否则上下文会爆炸、也没法单独删掉某一场），但教练对「这个人」的认识应该一直保留。
+
+这就是长期记忆要干的事。LangGraph 给的载体叫 **Store**，在 LangChain 1.x 里通过 `create_agent(store=...)` 接进来。这一节咱们把它拆开：Store 是什么、namespace 怎么设计、用户画像怎么存、跨会话怎么加载，以及一个能跑起来的「记住偏好并在下一次对话使用」的完整例子。
+
+## Store 的三件套：namespace、key、value
+
+把 Store 想成一个**带层级的 JSON 文档库**：
+
+```text
+namespace（元组，像文件夹）          key（像文件名）        value（JSON dict）
+("interview_coach", "u_1001", "profile")   "profile"          {"name": "小林", "target_role": "后端开发", ...}
+("interview_coach", "u_1001", "memories")  "m_001"            {"type": "weakness", "key": "weakness:sql_index", ...}
+("interview_coach", "u_1001", "memories")  "m_002"            {"type": "preference", "key": "preference:answer_style", ...}
+("interview_coach", "u_1001", "sessions")  "s_20261218"       {"mode": "mock", "summary": "...", "score": 5.2}
+```
+
+和 checkpointer 对比一下，你就知道为什么要两套东西：
+
+| 维度 | Checkpointer | Store |
+| --- | --- | --- |
+| 作用域 | 单个 thread | 跨 thread、跨会话 |
+| 数据 | 图的状态快照（主要是 `messages`） | 任意 JSON 文档，自己定 schema |
+| 组织方式 | `thread_id` → 一串 `checkpoint_id` | `namespace` → `key` → `value` |
+| 谁维护结构 | 框架按图的 channel 自动存 | 你自己定，类 Redis / 文档库 |
+| 典型用途 | 会话恢复、回滚、人工审核 | 用户画像、偏好、薄弱点、历史会话记录 |
+
+一句话：**checkpointer 记「这一场聊到哪了」，Store 记「这个人是谁、发生过什么」。** 两套一起用，才是完整的记忆。
+
+Store 的常用 API 就六个：
+
+| 方法 | 作用 | 说明 |
+| --- | --- | --- |
+| `store.put(namespace, key, value)` | 写入/覆盖一份文档 | `value` 必须是 JSON 可序列化的 dict，Pydantic 模型要先 `.model_dump()` |
+| `store.get(namespace, key)` | 精确取一份 | 不存在返回 `None`；返回 `Item`，内容在 `.value` |
+| `store.search(namespace_prefix, *, query=None, filter=None, limit=10, offset=0)` | 列/搜 | 不传 `query` 时按 namespace 前缀列；传 `query` 需要配置语义索引 |
+| `store.delete(namespace, key)` | 删除一份 | 后续 6.6 的「遗忘」会大量用到 |
+| `store.list_namespaces(prefix=..., suffix=..., max_depth=..., limit=...)` | 列出有哪些 namespace | 做后台清理、审计时有用 |
+| `store.search(...)` 的 `filter` | 按 value 字段等值过滤 | 例如 `filter={"type": "weakness"}` |
+
+有四个行为细节必须记住，不然踩坑了不知道为啥：
+
+1. **namespace 是元组，按前缀匹配**。`store.search(("interview_coach", "u_1001"))` 会把该用户的 profile、memories、sessions 全列出来；`store.search(("interview_coach",))` 则会把**所有用户**的数据都列出来——用户侧的接口绝对不能这么查。
+2. **`search` 结果超过 `limit` 会被静默截断**，没有「还有更多」的信号。默认 `limit=10`，记忆多的用户一定要显式传大一点，或者分页。
+3. **排序依赖后端**。`InMemoryStore` 按插入顺序返回（最新的在最后）；`PostgresStore` 按 `updated_at` 倒序（最新的在前）。别依赖返回顺序，要排序自己按 `item.updated_at` 排。
+4. **`Item` 的字段**：`key`、`value`、`namespace`、`created_at`、`updated_at`；配置了语义搜索且传了 `query` 时还会带 `score`。
+
+## namespace 设计：把「这是谁的记忆」写进路径里
+
+面试教练的 namespace 约定如下（后面 6.9–6.11 的代码都按这个来）：
+
+```python
+APP = "interview_coach"
+
+def profile_ns(user_id: str)   -> tuple[str, ...]: return (APP, user_id, "profile")
+def memory_ns(user_id: str)    -> tuple[str, ...]: return (APP, user_id, "memories")
+def session_ns(user_id: str)   -> tuple[str, ...]: return (APP, user_id, "sessions")
+def question_ns(role: str)     -> tuple[str, ...]: return (APP, "question_bank", role)
+```
+
+为什么把 `user_id` 放进 namespace，而不是只放在 value 的字段里？三个理由：
+
+- **隔离是结构性的**：读取永远从 `("interview_coach", 当前登录用户)` 开始，A 用户的数据物理上就不在 B 的检索路径里。就算代码写错，也很难串。
+- **权限校验有抓手**：所有写操作都用 `runtime.context.user_id` 拼 namespace，而不是用模型传进来的参数。模型想写别人的记忆？它连那个路径都拼不出来。
+- **前缀检索方便**：列「我这个用户的所有记忆」很自然；全局题库放在 `("interview_coach", "question_bank", role)`，和用户数据天然分开。
+
+PS：注意 `"question_bank"` 这个位置的值是用户 ID 可能出现的地方，你如果拿 `("interview_coach",)` 做前缀扫描，会把题库也扫出来。所以前缀扫描只用于运维，不要用于用户请求路径。
+
+## 用户画像：事实型记忆与摘要型记忆
+
+Store 里存什么？咱们在 6.1 定了两个模型：`UserProfile` 和 `MemoryItem`。它们其实代表两种不同形态的记忆。
+
+| | 事实型记忆 | 摘要型记忆 |
+| --- | --- | --- |
+| 长什么样 | 结构化字段：`target_role="后端开发"`、`target_city="上海"` | 一段叙述：「联合索引最左前缀反复说反，建议先复述索引列顺序再练 3 题」 |
+| 存哪 | `profile` 这一份文档 | `memories` 下一条条 `MemoryItem` |
+| 怎么更新 | 直接覆盖字段 | 重写、合并、或替代旧条目 |
+| 冲突好判定吗 | 好，一个字段只能有一个当前值 | 不好，两条都在说「SQL 索引」，得靠 key 或相似度 |
+| 适合干什么 | 每轮拼进 system prompt（便宜、稳定） | 召回、引用、追证据、做复测 |
+| 典型字段 | 姓名、岗位、城市、年限、技术栈、薄弱点标签、偏好 | 薄弱点证据、情景记录、纠正记录、强项 |
+
+我的经验是**两者都要，而且要联动**。画像相当于一份「物化视图」：从一堆记忆里提炼出当前值，用的时候 150–300 token 就能把这个人说清楚，不用每轮去搜。记忆条目则保留「为什么这么认为」：哪场面试、哪道题、当时怎么答的。将来用户说「我 SQL 不弱啊」，你能拿出证据来，也能改。
+
+联动靠 `key`：`MemoryItem.key = "goal:target_role"` 对应 `profile.target_role`；`"weakness:sql_index"` 对应 `profile.weak_tags` 里的 `"sql_index"`。6.6 的 `MemoryManager` 和 6.10 的写入流程会负责让它们保持一致。
+
+## 跨会话加载：把画像读进 system prompt
+
+接法有三种，各有各的位置：
+
+| 位置 | 写法 | 适合 | 注意 |
+| --- | --- | --- | --- |
+| 创建 Agent 时写死 | `system_prompt=build_prompt(profile)` | 每个用户建一个 agent，或一次请求建一次 | 画像变了要重建；多用户服务里不划算 |
+| 工具里读写 | `runtime.store` | 模型主动「记住这个」、查自己的资料 | 依赖模型判断，模型不调工具你就拿不到 |
+| 中间件动态读 | `@dynamic_prompt` 里读 `request.runtime.store` | 开场自动带上画像、每轮自动注入 | 每次模型调用都会读一次（本地/内存很快） |
+
+推荐组合：**`@dynamic_prompt` 负责「读画像」，工具负责「模型主动写」，会话结束的收尾脚本负责「批量提取写」**（6.10 细讲）。工具是「保险」，不能当唯一通道。
+
+下面是可运行的完整例子：`lesson04_store.py`。场景是——会话 A 里用户说了自己的情况，教练用工具记住；会话 B 换了新 thread，教练开场就把画像带上了。
+
+```python
+# lesson04_store.py
+import json
+import os
+from dataclasses import dataclass
+from typing import Literal
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRequest, dynamic_prompt
+from langchain.tools import ToolRuntime, tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+
+from models import UserProfile, utc_now
+
+APP = "interview_coach"
+
+
+def profile_ns(user_id: str): return (APP, user_id, "profile")
+def memory_ns(user_id: str): return (APP, user_id, "memories")
+
+
+def load_profile(st, user_id: str) -> UserProfile:
+    item = st.get(profile_ns(user_id), "profile")
+    return UserProfile(**item.value) if item else UserProfile(user_id=user_id)
+
+
+def save_profile(st, profile: UserProfile) -> None:
+    profile.updated_at = utc_now()
+    st.put(profile_ns(profile.user_id), "profile", profile.model_dump())
+
+
+@dataclass
+class CoachContext:
+    user_id: str
+
+
+@tool
+def remember_fact(field: Literal["name", "target_role", "target_city", "years_of_experience"],
+                  value: str, runtime: ToolRuntime[CoachContext]) -> str:
+    """记住候选人的一条稳定信息。当用户明确说出姓名、目标岗位、目标城市或工作年限时调用。"""
+    st = runtime.store
+    uid = runtime.context.user_id          # 身份只信 context，不信模型
+    profile = load_profile(st, uid)
+    if field == "years_of_experience":
+        profile.years_of_experience = float(value)
+    else:
+        setattr(profile, field, value)
+    save_profile(st, profile)
+    return f"已记住 {field} = {value}"
+
+
+@dynamic_prompt
+def coach_prompt(request: ModelRequest) -> str:
+    ctx = request.runtime.context
+    st = request.runtime.store
+    profile = load_profile(st, ctx.user_id)
+
+    known = []
+    if profile.name:
+        known.append(f"姓名：{profile.name}")
+    if profile.target_role:
+        known.append(f"目标岗位：{profile.target_role}")
+    if profile.target_city:
+        known.append(f"目标城市：{profile.target_city}")
+    if profile.years_of_experience:
+        known.append(f"工作年限：{profile.years_of_experience} 年")
+    if profile.preferences.get("answer_style"):
+        known.append(f"点评偏好：{profile.preferences['answer_style']}")
+    block = "；".join(known) if known else "暂无长期记忆，需要先了解候选人背景。"
+
+    return f"""你是 AI 面试教练，正在做后端开发岗模拟面试。
+【已知的用户画像】{block}
+规则：
+1. 画像里已经有的信息，不要再问一遍，直接使用。
+2. 用户主动说出姓名、目标岗位、目标城市、工作年限时，调用 remember_fact 记住。
+3. 每次只问一个问题；点评先给结论再展开。"""
+
+
+llm = ChatOpenAI(model="deepseek-chat", base_url="https://api.deepseek.com",
+                 api_key=os.environ["DEEPSEEK_API_KEY"], temperature=0.3)
+store = InMemoryStore()
+checkpointer = InMemorySaver()
+
+agent = create_agent(
+    model=llm,
+    tools=[remember_fact],
+    middleware=[coach_prompt],
+    checkpointer=checkpointer,
+    store=store,
+    context_schema=CoachContext,
+)
+
+ctx = CoachContext(user_id="u_1001")
+
+# ---------- 会话 A：新的 thread ----------
+print("=== 会话 A（thread=s_a）===")
+r = agent.invoke(
+    {"messages": [{"role": "user",
+                   "content": "你好，我叫小林，在准备后端开发面试，目标城市上海，工作两年了。"}]},
+    config={"configurable": {"thread_id": "s_a"}},
+    context=ctx,
+)
+print("教练>", r["messages"][-1].content)
+
+# 打印这一轮模型有没有调工具
+called = [tc["name"] for m in r["messages"] if getattr(m, "tool_calls", None) for tc in m.tool_calls]
+print("本轮工具调用:", called)
+
+# 兜底：个别模型可能没调工具，这里保证后续演示能进行
+if store.get(profile_ns("u_1001"), "profile") is None:
+    print("[兜底] 模型未调用 remember_fact，脚本代为写入")
+    save_profile(store, UserProfile(user_id="u_1001", name="小林", target_role="后端开发",
+                                    target_city="上海", years_of_experience=2))
+for item in store.search((APP, "u_1001")):
+    print("  store 条目:", item.namespace, item.key, "→", json.dumps(item.value, ensure_ascii=False)[:80])
+
+# ---------- 会话 B：另一个新 thread，同一个 user ----------
+print("\n=== 会话 B（thread=s_b，全新会话）===")
+r = agent.invoke(
+    {"messages": [{"role": "user", "content": "我们又见面了。你还了解我哪些情况？说给我听听。"}]},
+    config={"configurable": {"thread_id": "s_b"}},
+    context=ctx,
+)
+print("教练>", r["messages"][-1].content)
+
+r = agent.invoke(
+    {"messages": [{"role": "user", "content": "好，那我们今天从数据库第一题开始吧。"}]},
+    config={"configurable": {"thread_id": "s_b"}},
+    context=ctx,
+)
+print("教练>", r["messages"][-1].content)
+```
+
+预期输出（教练措辞会变，但信息点应该都在）：
+
+```text
+=== 会话 A（thread=s_a）===
+教练> 小林你好，目标上海、两年经验的后端方向，了解了。那咱们直接开始：第一题，……
+本轮工具调用: ['remember_fact']
+  store 条目: ('interview_coach', 'u_1001', 'profile') profile → {"user_id": "u_1001", "name": "小林", "target_role": "后端开发", "target_city": "上海", ...}
+
+=== 会话 B（thread=s_b，全新会话）===
+教练> 了解的情况是：你叫小林，目标岗位是后端开发，目标城市上海，工作两年。上次我们刚开始聊数据库，要不要先从索引题接着来？
+教练> 好的，第一题：orders 表上有联合索引 (user_id, status, created_at)，……
+```
+
+注意 `s_b` 和 `s_a` 是两个互不相干的 thread，checkpointer 里没有任何共同历史。教练能叫出「小林」，**全靠 `coach_prompt` 在每次调用模型前，从 Store 里把 profile 读出来拼进 system prompt**。这就是跨会话记忆的最小闭环。
+
+## 持久化：InMemoryStore 之后呢
+
+`InMemoryStore` 跟 `InMemorySaver` 一样，进程退出就没了。生产要持久化，官方给的是 Postgres：
+
+```python
+from collections.abc import Sequence
+from langgraph.store.base import IndexConfig
+from langgraph.store.postgres import PostgresStore
+
+def embed(texts: Sequence[str]) -> list[list[float]]:
+    # 调你的 embedding 模型，例如 OpenAI 兼容的 embedding 接口，返回等长向量
+    ...
+
+DB_URI = "postgresql://postgres:postgres@localhost:5432/postgres?sslmode=disable"
+with PostgresStore.from_conn_string(DB_URI, index=IndexConfig(embed=embed, dims=1024)) as store:
+    store.setup()                       # 首次建表
+    agent = create_agent(model=llm, tools=[remember_fact], store=store,
+                         checkpointer=checkpointer, context_schema=CoachContext)
+```
+
+几个要点：
+
+- **`IndexConfig` 是语义搜索的开关**。不配 `index`，`store.search(..., query="我喜欢怎么被点评")` 就不能用（会按「不支持向量检索」处理或退化为普通列表）；配了以后，写入的文档会被 embedding 建索引，`search` 返回的 `Item` 会带 `score`。`InMemoryStore` 同样支持 `InMemoryStore(index=IndexConfig(embed=embed, dims=1024))`，本地也能试。
+- **可以只索引某些字段**：`store.put(ns, key, value, index=["content"])` 告诉它只对 `content` 建向量索引，别把整个 JSON 都嵌进去（参数名以你本地版本为准）。
+- **官方没有 SQLite 版 Store**。本地想持久化，要么起一个 Postgres（Docker 一行命令），要么自己写一层 JSON 文件/SQLite 适配器。本章的实战为了聚焦记忆逻辑，用 `InMemoryStore` + 可选的 JSON 落盘导出，不引入额外服务依赖。
+- **Store 和 Checkpointer 可以共用一个 Postgres 实例**，但它们是各自独立的表，`setup()` 也要分别调用。
+
+## 常见坑
+
+- **每次请求新建 agent、每次新建 store**：`InMemoryStore()` 写在请求处理函数里，那它和内存字典没区别。store 和 checkpointer 都应该是进程级的单例（或连接池），在应用启动时创建。
+- **用模型给的 user_id 当 namespace**：工具签名里写 `def remember(user_id: str, ...)`，模型偶尔会填错或被人诱导填别人。身份参数只能从 `runtime.context` 拿。
+- **把整个 profile 的 JSON 原样塞进 prompt**：字段一多就是几百 token，还带一堆 `None`。写一个 `render_profile_block(profile)`，只拼有值的、模型用得上的字段。
+- **画像存了不更新**：用户换了目标城市，profile 还是旧的。写入路径要统一收敛到 `save_profile`，并配合 6.6 的冲突处理。
+- **把 Store 当消息历史用**：Store 不会参与 `add_messages` 的 reducer，也不影响 checkpoint。想「恢复对话」还是得靠 checkpointer。
+- **`store.search` 忘了 `limit`**：默认 10 条，被静默截断。排查「明明存了 15 条薄弱点只召回 3 条」时，先看 `limit`。
+- **往 value 里塞不可序列化对象**：`item.value` 必须是 JSON dict。datetime 用 ISO 字符串（`models.py` 里的 `utc_now()` 就是干这个的）。
+
+## 本节小结
+
+- checkpointer 按 thread 隔离，换个 thread 就失忆；跨会话的「这个人是谁」要靠 Store（`namespace` → `key` → `value` 的 JSON 文档库），通过 `create_agent(store=...)` 接入。
+- Store 常用 `put/get/search/delete/list_namespaces`；namespace 前缀匹配、`search` 的 `limit` 默认 10 且静默截断、排序依赖后端，这三条最容易踩。
+- namespace 设计把 `user_id` 写进路径：`("interview_coach", user_id, "profile" | "memories" | "sessions")`，题库放 `("interview_coach", "question_bank", role)`；身份永远取 `runtime.context.user_id`。
+- 画像适合放事实型记忆（结构化字段，每轮 150–300 token 注入），`MemoryItem` 适合放摘要型记忆（证据、建议、情景）；通过 `key` 联动，画像相当于物化视图。
+- 加载画像最顺的位置是 `@dynamic_prompt` 里读 `request.runtime.store`；写入用工具兜底 + 会话结束批量提取。生产用 `PostgresStore` + `IndexConfig` 开语义检索，本章实战为聚焦逻辑用 `InMemoryStore`。
